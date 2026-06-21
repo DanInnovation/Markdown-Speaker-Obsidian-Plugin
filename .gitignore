@@ -1,5 +1,7 @@
 .DS_Store
 **/.DS_Store
+AGENTS.md
+MEMORY.md
 node_modules/
 .env
 .env.*
