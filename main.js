@@ -5,6 +5,7 @@ const {
   Notice,
   Plugin,
   TFile,
+  TFolder,
 } = require("obsidian");
 
 const VIEW_TYPE = "markdown-speaker-view";
@@ -168,7 +169,9 @@ async function renderMarkdown(app, markdown, target, sourcePath, component) {
 
 class MarkdownSpeakerPlugin extends Plugin {
   async onload() {
-    this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    this.settings = Object.assign(structuredClone(DEFAULT_SETTINGS), await this.loadData());
+    this.saveQueue = Promise.resolve();
+    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => this.moveMarks(file, oldPath)));
 
     this.registerView(VIEW_TYPE, (leaf) => new MarkdownSpeakerView(leaf, this));
 
@@ -233,8 +236,44 @@ class MarkdownSpeakerPlugin extends Plugin {
     }
   }
 
-  async saveSettings() {
-    await this.saveData(this.settings);
+  moveMarks(file, oldPath) {
+    const newPath = file.path;
+    if (!oldPath || !newPath || oldPath === newPath) return;
+    const folder = file instanceof TFolder;
+    const conflicts = new Set();
+    let changed = false;
+    for (const marks of [this.settings.autoMarks, this.settings.manualMarks]) {
+      const keys = folder
+        ? Object.keys(marks).filter((key) => key.startsWith(oldPath + "/"))
+        : [oldPath];
+      for (const key of keys) {
+        if (!Object.hasOwn(marks, key)) continue;
+        const target = newPath + key.slice(oldPath.length);
+        if (Object.hasOwn(marks, target) && marks[target] !== marks[key]) {
+          conflicts.add(target);
+          continue;
+        }
+        marks[target] = marks[key];
+        delete marks[key];
+        changed = true;
+      }
+    }
+    if (conflicts.size) {
+      this.forEachView((view) => {
+        if (conflicts.has(view.fileKey())) view.pauseSpeech();
+      });
+      new Notice("Markdown Speaker：新位置已有不同的进度或书签，冲突的记录已分别保留。");
+    }
+    if (changed) return this.saveSettings();
+  }
+
+  saveSettings() {
+    // Serialize writes so an earlier save cannot restore a renamed path.
+    const write = this.saveQueue.then(() => this.saveData(this.settings));
+    this.saveQueue = write.catch(() => {
+      new Notice("Markdown Speaker：保存失败，请检查库目录是否可写。");
+    });
+    return write;
   }
 }
 
@@ -460,6 +499,7 @@ class MarkdownSpeakerView extends ItemView {
     });
     this.languageSelect.addEventListener("change", async () => {
       this.updateVoiceOptions();
+      this.saveVoiceSettings();
       await this.applySettingsNow();
     });
     this.voiceSelect.addEventListener("change", async () => {
@@ -491,10 +531,13 @@ class MarkdownSpeakerView extends ItemView {
     if (this.engineSelect.value === "browser" && !this.browserVoices.length) this.engineSelect.value = "say";
     if (this.engineSelect.value === "say" && !this.sayVoices.length && this.browserVoices.length) this.engineSelect.value = "browser";
     if (window.speechSynthesis) {
-      window.speechSynthesis.onvoiceschanged = () => {
+      this.registerDomEvent(window.speechSynthesis, "voiceschanged", () => {
         this.loadBrowserVoices();
+        if (this.plugin.settings.engine === "browser" && this.browserVoices.length) {
+          this.engineSelect.value = "browser";
+        }
         if (this.engineSelect.value === "browser") this.populateLanguages();
-      };
+      });
     }
     this.populateLanguages();
   }
@@ -559,7 +602,6 @@ class MarkdownSpeakerView extends ItemView {
       this.voiceSelect.appendChild(option);
     }
     this.voiceSelect.value = this.preferredVoice(filtered);
-    this.saveVoiceSettings();
   }
 
   preferredVoice(filtered) {
@@ -595,7 +637,7 @@ class MarkdownSpeakerView extends ItemView {
     this.current = Math.max(
       0,
       Math.min(
-        Number(this.plugin.settings.autoMarks[file.path] || this.plugin.settings.manualMarks[file.path] || 0),
+        Number(this.plugin.settings.autoMarks[file.path] ?? this.plugin.settings.manualMarks[file.path] ?? 0),
         Math.max(0, this.chunks.length - 1)
       )
     );
@@ -899,7 +941,8 @@ class MarkdownSpeakerView extends ItemView {
     if (update) {
       this.playing = false;
       this.paused = false;
-      await this.saveAutoPosition();
+      // Navigation already saves each position. Closing must not replace a conflicting mark.
+      if (this.plugin.settings.autoMarks[this.fileKey()] === undefined) await this.saveAutoPosition();
       this.refreshCurrentView(false);
       this.setStatus("已停止");
     }
